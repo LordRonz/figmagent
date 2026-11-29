@@ -1,7 +1,7 @@
 import { assetPath, assignAssetFilenames, retainedAssets } from "./assets";
 import { omitLayerNames } from "./omit-layer-names";
 import { countNodes, isRecord, normalizeObject, normalizeValue, sanitizeFilename } from "./plain";
-import { serializeFigm, serializeForAi, serializeJson } from "./serialize";
+import { serializeExtraction, serializeFigm, serializeForAi, serializeJson } from "./serialize";
 import type {
   AssetDescriptor,
   ComponentDefinition,
@@ -135,6 +135,7 @@ interface ExtractionState {
   assets: Map<string, AssetDescriptor>;
   warnings: ExportWarning[];
   variableTasks: Map<string, Promise<void>>;
+  collectionTasks: Map<string, Promise<VariableCollection | null>>;
   styleTasks: Map<string, Promise<void>>;
   componentTasks: Map<string, Promise<void>>;
   devResources: Map<string, JsonValue[]>;
@@ -226,13 +227,20 @@ async function resolveVariable(
     try {
       const variable = await figma.variables.getVariableByIdAsync(id);
       if (!variable) throw new Error("Variable is unavailable");
-      const collection = await figma.variables.getVariableCollectionByIdAsync(
-        variable.variableCollectionId,
-      );
+      const collectionId = variable.variableCollectionId;
+      let collectionTask = state.collectionTasks.get(collectionId);
+      if (!collectionTask) {
+        collectionTask = figma.variables
+          .getVariableCollectionByIdAsync(collectionId)
+          .catch((error) => {
+            state.collectionTasks.delete(collectionId);
+            throw error;
+          });
+        state.collectionTasks.set(collectionId, collectionTask);
+      }
+      const collection = await collectionTask;
       const resolvedModes = actualValue(consumer, "resolvedVariableModes");
-      const modeId = isRecord(resolvedModes)
-        ? resolvedModes[variable.variableCollectionId]
-        : undefined;
+      const modeId = isRecord(resolvedModes) ? resolvedModes[collectionId] : undefined;
       const mode = collection?.modes.find((item) => item.modeId === modeId) ?? collection?.modes[0];
       const definition: VariableDefinition = {
         id,
@@ -292,6 +300,21 @@ async function resolveStyle(id: string, nodeId: string, state: ExtractionState):
   })();
   state.styleTasks.set(id, task);
   return task;
+}
+
+function resolveNodeStyles(
+  raw: RawNode,
+  actual: SceneNode | undefined,
+  state: ExtractionState,
+): Promise<void>[] {
+  const { children: _children, ...local } = raw;
+  const styleIds = collectStyleIds(local);
+  for (const key of ["fillStyleId", "strokeStyleId", "effectStyleId", "textStyleId"]) {
+    const id = actualValue(actual, key);
+    if (typeof id === "string" && id) styleIds.add(id);
+  }
+  const nodeId = actual?.id ?? (typeof raw.id === "string" ? raw.id : "unknown");
+  return [...styleIds].map((id) => resolveStyle(id, nodeId, state));
 }
 
 async function resolveComponent(
@@ -439,7 +462,10 @@ async function extractPluginMetadata(
   devResources?: JsonValue[];
   assetRefs?: string[];
 }> {
-  if (!actual) return {};
+  if (!actual) {
+    await Promise.all(resolveNodeStyles(raw, actual, state));
+    return {};
+  }
   const result: {
     text?: JsonObject;
     component?: JsonObject;
@@ -520,15 +546,9 @@ async function extractPluginMetadata(
 
   const variableSource = [raw.boundVariables, actualValue(actual, "boundVariables"), result.text];
   const variableIds = collectAliases(variableSource);
-  const styleIds = collectStyleIds([
-    raw,
-    ...["fillStyleId", "strokeStyleId", "effectStyleId", "textStyleId"].map((key) => ({
-      [key]: actualValue(actual, key),
-    })),
-  ]);
   await Promise.all([
     ...[...variableIds].map((id) => resolveVariable(id, actual, state)),
-    ...[...styleIds].map((id) => resolveStyle(id, actual.id, state)),
+    ...resolveNodeStyles(raw, actual, state),
   ]);
   return result;
 }
@@ -589,13 +609,14 @@ function initialState(options: ExportOptions): ExtractionState {
     assets: new Map(),
     warnings: [],
     variableTasks: new Map(),
+    collectionTasks: new Map(),
     styleTasks: new Map(),
     componentTasks: new Map(),
     devResources: new Map(),
   };
 }
 
-async function readDevResources(root: SceneNode, state: ExtractionState): Promise<void> {
+async function readDevResources(root: SceneNode) {
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     const resources = await Promise.race([
@@ -615,15 +636,7 @@ async function readDevResources(root: SceneNode, state: ExtractionState): Promis
       existing.push(normalized);
       byNode.set(resource.nodeId, existing);
     }
-    for (const [nodeId, links] of byNode) state.devResources.set(nodeId, links);
-  } catch (error) {
-    warn(
-      state,
-      "DEV_RESOURCES_UNAVAILABLE",
-      "Developer resources could not be read",
-      error,
-      root.id,
-    );
+    return byNode;
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
   }
@@ -669,10 +682,16 @@ interface RootBounds {
 }
 
 export function createVirtualRoot(roots: DesignNode[], bounds: RootBounds[]): DesignNode {
-  const minX = Math.min(...bounds.map((box) => box.x));
-  const minY = Math.min(...bounds.map((box) => box.y));
-  const maxX = Math.max(...bounds.map((box) => box.x + box.width));
-  const maxY = Math.max(...bounds.map((box) => box.y + box.height));
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const box of bounds) {
+    minX = Math.min(minX, box.x);
+    minY = Math.min(minY, box.y);
+    maxX = Math.max(maxX, box.x + box.width);
+    maxY = Math.max(maxY, box.y + box.height);
+  }
   const children = roots.map((root, index) => {
     const box = bounds[index];
     if (!box) return root;
@@ -692,34 +711,63 @@ export async function extractSelection(options: ExportOptions): Promise<Generate
   if (!selected.length) throw new Error("Select at least one Figma layer or frame");
   const state = initialState(options);
   const roots: DesignNode[] = [];
+  const bounds: RootBounds[] = [];
 
-  for (const selectedNode of selected) {
-    const actualById = new Map(descendants(selectedNode).map((node) => [node.id, node]));
-    try {
-      const [raw] = await Promise.all([
-        exportedRoot(selectedNode),
-        readDevResources(selectedNode, state),
-      ]);
-      const root = await normalizeNode(raw, actualById, state, true);
-      if (root) roots.push(root);
-    } catch (error) {
-      state.warnings.push({
-        code: "ROOT_EXPORT_FAILED",
-        message: error instanceof Error ? error.message : "The selected root could not be exported",
-        nodeId: selectedNode.id,
+  const rootBatchSize = 8;
+  for (let start = 0; start < selected.length; start += rootBatchSize) {
+    const batch = selected.slice(start, start + rootBatchSize).map((node) => ({
+      node,
+      read: Promise.allSettled([exportedRoot(node), readDevResources(node)]),
+    }));
+    // Resolve shared definitions in selection order even when Figma responds out of order.
+    for (const { node, read } of batch) {
+      try {
+        const [raw, resources] = await read;
+        if (raw.status === "rejected") throw raw.reason;
+        if (resources.status === "fulfilled") {
+          for (const [id, links] of resources.value) state.devResources.set(id, links);
+        } else {
+          warn(
+            state,
+            "DEV_RESOURCES_UNAVAILABLE",
+            "Developer resources could not be read",
+            resources.reason,
+            node.id,
+          );
+        }
+        const actualById = new Map(descendants(node).map((item) => [item.id, item]));
+        const root = await normalizeNode(raw.value, actualById, state, true);
+        if (root) {
+          const box = node.absoluteBoundingBox;
+          bounds.push({
+            x: box?.x ?? node.x,
+            y: box?.y ?? node.y,
+            width: node.width,
+            height: node.height,
+          });
+          roots.push(root);
+        }
+      } catch (error) {
+        warn(
+          state,
+          "ROOT_EXPORT_FAILED",
+          "The selected root could not be exported",
+          error,
+          node.id,
+        );
+      }
+      const screenshotId = `screenshot:${node.id}`;
+      state.assets.set(screenshotId, {
+        id: screenshotId,
+        kind: "screenshot",
+        nodeId: node.id,
+        name: node.name,
+        filename: `${sanitizeFilename(node.name)}-reference.png`,
+        status: "available",
+        width: node.width,
+        height: node.height,
       });
     }
-    const screenshotId = `screenshot:${selectedNode.id}`;
-    state.assets.set(screenshotId, {
-      id: screenshotId,
-      kind: "screenshot",
-      nodeId: selectedNode.id,
-      name: selectedNode.name,
-      filename: `${sanitizeFilename(selectedNode.name)}-reference.png`,
-      status: "available",
-      width: selectedNode.width,
-      height: selectedNode.height,
-    });
   }
 
   await settleDefinitionTasks(state);
@@ -735,20 +783,7 @@ export async function extractSelection(options: ExportOptions): Promise<Generate
   if (!roots.length)
     throw new Error(state.warnings[0]?.message ?? "No selection could be exported");
 
-  const contextRoots =
-    roots.length > 1
-      ? [
-          createVirtualRoot(
-            roots,
-            selected.map((node) => ({
-              x: node.absoluteBoundingBox?.x ?? node.x,
-              y: node.absoluteBoundingBox?.y ?? node.y,
-              width: node.width,
-              height: node.height,
-            })),
-          ),
-        ]
-      : roots;
+  const contextRoots = roots.length > 1 ? [createVirtualRoot(roots, bounds)] : roots;
   const context: DesignContext = {
     schema: "figmagent.design-context/v1",
     source: {
@@ -771,16 +806,7 @@ export async function extractSelection(options: ExportOptions): Promise<Generate
       message: `This selection contains ${nodeCount} nodes; select a smaller subtree if the LLM context is too large.`,
     });
   }
-  let figm = serializeFigm(context);
-  let json = serializeJson(context);
-  if (figm.length > 250_000 || json.length > 250_000) {
-    context.warnings.push({
-      code: "LARGE_OUTPUT",
-      message: `Output size is ${figm.length.toLocaleString()} compact / ${json.length.toLocaleString()} JSON characters; select a smaller subtree if needed.`,
-    });
-    figm = serializeFigm(context);
-    json = serializeJson(context);
-  }
+  const { figm, json } = serializeExtraction(context);
   return {
     context,
     figm,

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { exportAsset, extractSelection, prepareHandoffAssets } from "../src/extract";
+import { serializeFigm, serializeJson } from "../src/serialize";
 
 function mockFigma(t: test.TestContext, failResources = false, hangResources = false) {
   const calls: { nodeId: string; includeChildren: boolean }[] = [];
@@ -76,10 +77,122 @@ function mockFigma(t: test.TestContext, failResources = false, hangResources = f
     if (original) Object.defineProperty(globalThis, "figma", original);
     else Reflect.deleteProperty(globalThis, "figma");
   });
-  return { calls, imageReads: () => imageReads, resources, child, nested, rawNested };
+  return { calls, imageReads: () => imageReads, resources, root, raw, child, nested, rawNested };
 }
 
 const options = { includeHidden: false, includeAllVariantsAndModes: false };
+
+test("copy resolves local styles only on layers included in the export", async (t) => {
+  const { root, raw, rawNested } = mockFigma(t);
+  Object.assign(root, { strokeStyleId: "live" });
+  Object.assign(raw, { fillStyleId: "root" });
+  Object.assign(rawNested, { styleOverrideTable: { 1: { textStyleId: "nested" } } });
+  Object.assign(raw.children[0]?.children[1] ?? {}, { fillStyleId: "hidden" });
+  raw.children[0]?.children.push({ ...rawNested, id: "raw-only", type: "RECTANGLE" });
+  Object.assign(raw.children[0]?.children[2] ?? {}, { effectStyleId: "raw-only" });
+  const calls: string[] = [];
+  Object.assign(figma, {
+    getStyleByIdAsync: async (id: string) => {
+      calls.push(id);
+      return { name: id, type: "PAINT", remote: false };
+    },
+  });
+
+  for (const includeHidden of [false, true]) {
+    calls.length = 0;
+    const output = await extractSelection({ ...options, includeHidden });
+    const expected = includeHidden
+      ? ["hidden", "live", "nested", "raw-only", "root"]
+      : ["live", "nested", "raw-only", "root"];
+    assert.deepEqual(calls.sort(), expected);
+    assert.deepEqual(Object.keys(output.context.definitions.styles).sort(), expected);
+  }
+});
+
+test("copy shares collection lookups while resolving each variable for its consumer", async (t) => {
+  const { raw, rawNested, root, nested } = mockFigma(t);
+  const alias = (id: string) => ({ type: "VARIABLE_ALIAS", id });
+  Object.assign(raw, { boundVariables: { width: alias("a"), height: alias("b") } });
+  Object.assign(rawNested, { boundVariables: { width: alias("c"), height: alias("d") } });
+  Object.assign(root, { resolvedVariableModes: { shared: "light" } });
+  Object.assign(nested, { resolvedVariableModes: { shared: "dark" } });
+  const calls: string[] = [];
+  Object.assign(figma, {
+    variables: {
+      getVariableByIdAsync: async (id: string) => ({
+        name: id,
+        variableCollectionId: id === "d" ? "other" : "shared",
+        resolvedType: "STRING",
+        remote: false,
+        resolveForConsumer: (consumer: SceneNode) => ({ value: `${consumer.id}:${id}` }),
+      }),
+      getVariableCollectionByIdAsync: async (id: string) => {
+        calls.push(id);
+        return {
+          name: id,
+          modes: [
+            { modeId: "light", name: "Light" },
+            { modeId: "dark", name: "Dark" },
+          ],
+        };
+      },
+    },
+  });
+
+  for (let run = 0; run < 2; run += 1) {
+    calls.length = 0;
+    const { context } = await extractSelection(options);
+    assert.deepEqual(calls.sort(), ["other", "shared"]);
+    const { a, b, c, d } = context.definitions.variables;
+    assert.deepEqual(
+      [a?.value, b?.value, c?.value, d?.value],
+      ["root:a", "root:b", "nested:c", "nested:d"],
+    );
+    assert.deepEqual([a?.mode, b?.mode, c?.mode, d?.mode], ["Light", "Light", "Dark", "Light"]);
+    assert.deepEqual(
+      [a?.collection, b?.collection, c?.collection, d?.collection],
+      ["shared", "shared", "shared", "other"],
+    );
+  }
+
+  const getCollection = figma.variables.getVariableCollectionByIdAsync;
+  let failed = false;
+  t.mock.method(figma.variables, "getVariableCollectionByIdAsync", async (id: string) => {
+    if (id === "shared" && !failed) {
+      failed = true;
+      throw new Error("Collection temporarily unavailable");
+    }
+    return getCollection(id);
+  });
+  const { context } = await extractSelection(options);
+  assert.equal(context.warnings.filter(({ code }) => code === "VARIABLE_UNAVAILABLE").length, 2);
+  assert.equal(context.definitions.variables.c?.value, "nested:c");
+});
+
+test("large extraction matches the full serializers with or without earlier warnings", async (t) => {
+  const { rawNested, nested } = mockFigma(t);
+  Object.assign(rawNested, { name: '"\\line\n'.repeat(40_000) });
+
+  for (const failProperties of [false, true]) {
+    if (failProperties) {
+      Object.defineProperty(nested, "componentProperties", {
+        get() {
+          throw new Error('Invalid "property"\nPath: C:\\missing');
+        },
+      });
+    }
+    const output = await extractSelection(options);
+    const originalContext = { ...output.context, warnings: output.context.warnings.slice(0, -1) };
+    assert.equal(originalContext.warnings.length, Number(failProperties));
+    assert.deepEqual(output.context.warnings[output.context.warnings.length - 1], {
+      code: "LARGE_OUTPUT",
+      message: `Output size is ${serializeFigm(originalContext).length.toLocaleString()} compact / ${serializeJson(originalContext).length.toLocaleString()} JSON characters; select a smaller subtree if needed.`,
+    });
+    assert.equal(output.figm, serializeFigm(output.context));
+    assert.equal(output.json, serializeJson(output.context));
+    assert.ok(output.ai.endsWith(output.figm));
+  }
+});
 
 test("handoff keeps instances when Figma cannot read their component properties", async (t) => {
   const { child, nested, rawNested } = mockFigma(t);
@@ -134,6 +247,61 @@ test("copy batches subtree resources, preserves inherited links, and never reads
   assert.match(image.filename, /\.png$/);
   assert.ok(output.figm.includes(image.filename));
   assert.equal(mock.imageReads(), 2, "read once per requested individual or bundle download");
+});
+
+test("copy bounds root reads and preserves the order and positions of successful roots", async (t) => {
+  mockFigma(t);
+  const exports: string[] = [];
+  const resourceReads: string[] = [];
+  let releaseFailedRoot = () => {};
+  const slowResourceRead = new Promise<void>((resolve) => {
+    releaseFailedRoot = resolve;
+  });
+  const allIds = Array.from({ length: 10 }, (_, index) => `root-${index}`);
+  const roots = allIds.map((id, index) => ({
+    id,
+    name: id,
+    type: "FRAME",
+    width: 10,
+    height: 10,
+    exportSettings: [],
+    absoluteBoundingBox: { x: index, y: 0, width: 10, height: 10 },
+    exportAsync: async () => {
+      exports.push(id);
+      if (index === 4) throw new Error("Invalid root");
+      return { document: { id, name: id, type: "FRAME" } };
+    },
+    getDevResourcesAsync: async () => {
+      resourceReads.push(id);
+      if (index === 4) await slowResourceRead;
+      if (index === 7) throw new Error("Offline");
+      return [{ nodeId: id, name: id }];
+    },
+  }));
+  Object.assign(figma.currentPage, { selection: roots.reverse() });
+
+  const pending = extractSelection(options);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const firstExports = [...exports];
+  const firstResourceReads = [...resourceReads];
+  releaseFailedRoot();
+  const output = await pending;
+
+  assert.deepEqual(firstExports, allIds.slice(0, 8));
+  assert.deepEqual(firstResourceReads, firstExports);
+  assert.deepEqual(exports, allIds);
+  assert.deepEqual(resourceReads, allIds);
+  const children = output.context.roots[0]?.children;
+  assert.deepEqual(
+    children?.map(({ id }) => id),
+    allIds.filter((id) => id !== "root-4"),
+  );
+  assert.deepEqual(children?.[0]?.devResources, [{ nodeId: "root-0", name: "root-0" }]);
+  assert.equal(children?.find(({ id }) => id === "root-5")?.geometry.x, 5);
+  assert.deepEqual(output.context.warnings, [
+    { code: "ROOT_EXPORT_FAILED", message: "Invalid root", nodeId: "root-4" },
+    { code: "DEV_RESOURCES_UNAVAILABLE", message: "Offline", nodeId: "root-7" },
+  ]);
 });
 
 test("handoff overlaps asset reads with a limit and keeps archive order", async (t) => {

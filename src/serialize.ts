@@ -494,7 +494,8 @@ function childClipState(parent: DesignNode, child: DesignNode): ClipState | unde
   return undefined;
 }
 
-function nodeLine(
+function appendNodeLines(
+  lines: string[],
   node: DesignNode,
   depth: number,
   context: DesignContext,
@@ -502,7 +503,7 @@ function nodeLine(
   availableVectors: Set<string>,
   fixed = false,
   clipped?: ClipState,
-): string[] {
+): void {
   const geometry = node.geometry;
   const parts = [node.type];
   if (node.name !== undefined) parts.push(quote(node.name));
@@ -533,8 +534,8 @@ function nodeLine(
   const assetRefs = node.assetRefs?.filter((id) => retainedAssets.has(id));
   if (assetRefs?.length) parts.push(`assets=${assetRefs.map(quote).join(",")}`);
 
-  const lines = [`${"  ".repeat(depth)}${parts.join(" ")}`];
-  if (assetRefs?.some((id) => availableVectors.has(id))) return lines;
+  lines.push(`${"  ".repeat(depth)}${parts.join(" ")}`);
+  if (assetRefs?.some((id) => availableVectors.has(id))) return;
   const children = node.children ?? [];
   const fixedCount =
     typeof node.layout?.numberOfFixedChildren === "number"
@@ -542,19 +543,17 @@ function nodeLine(
       : 0;
   const fixedStart = children.length - fixedCount;
   for (const [index, child] of children.entries()) {
-    lines.push(
-      ...nodeLine(
-        child,
-        depth + 1,
-        context,
-        retainedAssets,
-        availableVectors,
-        index >= fixedStart,
-        childClipState(node, child),
-      ),
+    appendNodeLines(
+      lines,
+      child,
+      depth + 1,
+      context,
+      retainedAssets,
+      availableVectors,
+      index >= fixedStart,
+      childClipState(node, child),
     );
   }
-  return lines;
 }
 
 function definitionLines(context: DesignContext): string[] {
@@ -619,8 +618,8 @@ export function serializeFigm(context: DesignContext): string {
     if (asset.kind === "vector" && asset.status === "available") availableVectors.add(asset.id);
   }
   for (const root of context.roots)
-    lines.push(...nodeLine(root, 0, context, retainedAssets, availableVectors));
-  lines.push(...definitionLines(context));
+    appendNodeLines(lines, root, 0, context, retainedAssets, availableVectors);
+  for (const line of definitionLines(context)) lines.push(line);
   if (context.assets.length) {
     lines.push("assets:");
     for (const asset of context.assets.filter((item) => retainedAssets.has(item.id))) {
@@ -634,12 +633,36 @@ export function serializeFigm(context: DesignContext): string {
       );
     }
   }
-  lines.push(...warningLines(context));
+  for (const line of warningLines(context)) lines.push(line);
   return lines.join("\n");
 }
 
 export function serializeJson(context: DesignContext): string {
   return stableStringify(context);
+}
+
+export function serializeExtraction(context: DesignContext): { figm: string; json: string } {
+  const figm = serializeFigm(context);
+  const json = serializeJson(context);
+  if (figm.length <= 250_000 && json.length <= 250_000) return { figm, json };
+
+  const previousFigmTail = ["", ...warningLines(context)].join("\n");
+  const previousJsonTail = stableStringify({ warnings: context.warnings }).slice(1);
+  context.warnings.push({
+    code: "LARGE_OUTPUT",
+    message: `Output size is ${figm.length.toLocaleString()} compact / ${json.length.toLocaleString()} JSON characters; select a smaller subtree if needed.`,
+  });
+
+  // FIGM warnings are the final section and warnings sorts last in the canonical JSON.
+  return {
+    figm:
+      figm.slice(0, figm.length - previousFigmTail.length) +
+      ["", ...warningLines(context)].join("\n"),
+    json: json.endsWith(previousJsonTail)
+      ? json.slice(0, json.length - previousJsonTail.length) +
+        stableStringify({ warnings: context.warnings }).slice(1)
+      : serializeJson(context),
+  };
 }
 
 export function serializeForAi(context: DesignContext, figm = serializeFigm(context)): string {

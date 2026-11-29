@@ -58,6 +58,27 @@ test("serializes FIGM hierarchy, rich text, bindings, assets, and warnings", () 
   assert.equal(countNodes(context.roots), 4);
 });
 
+test("serializes a wide subtree without spreading its lines into one function call", () => {
+  const context = fixtureContext();
+  const count = 150_000;
+  context.roots = [
+    {
+      id: "wide",
+      type: "FRAME",
+      geometry: {},
+      children: Array.from({ length: count }, (_, index) => ({
+        id: `layer:${index}`,
+        type: "RECTANGLE",
+        geometry: {},
+      })),
+    },
+  ];
+
+  const figm = serializeFigm(context);
+  assert.equal(figm.match(/\n {2}RECTANGLE /g)?.length, count);
+  assert.ok(figm.includes(`\n  RECTANGLE id="layer:${count - 1}"\n`));
+});
+
 test("FIGM omits normalized noise while preserving implementation intent", () => {
   const context = fixtureContext();
   const root = context.roots[0];
