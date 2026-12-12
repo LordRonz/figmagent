@@ -18,6 +18,7 @@ test("an unrelated page edit does not discard an in-flight Copy for AI result", 
     off: (name: string) => pageHandlers.delete(name),
     selection: [] as unknown[],
   };
+  let scans = 0;
   const selected = {
     id: "frame:1",
     type: "FRAME",
@@ -29,7 +30,10 @@ test("an unrelated page edit does not discard an in-flight Copy for AI result", 
     height: 100,
     exportSettings: [],
     isAsset: false,
-    findAll: () => [],
+    findAll: () => {
+      scans++;
+      return [{ id: "descendant:1", type: "RECTANGLE" }];
+    },
     getDevResourcesAsync: async () => [],
     exportAsync: () => exportResult,
   };
@@ -56,6 +60,8 @@ test("an unrelated page edit does not discard an in-flight Copy for AI result", 
   });
   await import("../src/code");
   assert.ok(figmaMock.ui.onmessage);
+  await figmaMock.ui.onmessage({ type: "READY" });
+  assert.equal(scans, 0, "opening the plugin only needs the roots");
   const generate = figmaMock.ui.onmessage({
     type: "GENERATE",
     requestId: 1,
@@ -75,6 +81,11 @@ test("an unrelated page edit does not discard an in-flight Copy for AI result", 
   });
   finishExport({ document: { id: "frame:1", type: "FRAME", name: "Selected frame" } });
   await generate;
+  assert.equal(scans, 1, "watching and extraction share a single descendant scan");
+  const result = sent.find((message) => message.type === "RESULT");
+  assert.ok(result?.type === "RESULT");
+  assert.equal("context" in result.output, false);
+  assert.equal("ai" in result.output, false);
   assert.ok(sent.some((message) => message.type === "RESULT" && message.requestId === 1));
   assert.equal(sent.filter((message) => message.type === "STALE").length, 0);
 
@@ -90,6 +101,7 @@ test("an unrelated page edit does not discard an in-flight Copy for AI result", 
   });
   assert.ok(sent.some((message) => message.type === "STALE" && message.revision === 1));
 
+  assert.equal(scans, 1, "edits invalidate without another scan");
   selected.type = "INSTANCE";
   handlers.get("selectionchange")?.();
   const component = { id: "component:1", type: "COMPONENT", parent: page };
@@ -104,4 +116,21 @@ test("an unrelated page edit does not discard an in-flight Copy for AI result", 
     ],
   });
   assert.ok(sent.some((message) => message.type === "STALE" && message.revision === 3));
+  selected.type = "FRAME";
+  const pending = figmaMock.ui.onmessage({
+    type: "GENERATE",
+    requestId: 2,
+    revision: 3,
+    scopeKey: result.scopeKey,
+    options: { includeHidden: false, includeAllVariantsAndModes: false },
+  });
+  pageHandlers.get("nodechange")?.({
+    nodeChanges: [{ type: "DELETE", id: "descendant:1", node: {} }],
+  });
+  await pending;
+  assert.ok(sent.some((message) => message.type === "STALE" && message.requestId === 2));
+  assert.equal(
+    sent.some((message) => message.type === "RESULT" && message.requestId === 2),
+    false,
+  );
 });

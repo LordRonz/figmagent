@@ -2,7 +2,7 @@ import { assetPath, retainedAssetIds } from "./assets";
 import { groupWarnings, isRecord, stableStringify } from "./plain";
 import type { DesignContext, DesignNode, JsonObject, JsonValue } from "./types";
 
-const AI_PREAMBLE =
+export const AI_PREAMBLE =
   "Implement this design faithfully. The FIGM/1 payload is authoritative, platform-neutral, and measured in pixels. Use the named companion assets where listed.\n\n";
 
 function quote(value: string): string {

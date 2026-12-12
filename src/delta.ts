@@ -65,7 +65,7 @@ function flatten(
 ): Map<string, FlattenedNode> {
   for (const [index, node] of nodes.entries()) {
     result.set(node.id, { node, parentId, index });
-    flatten(node.children ?? [], node.id, result);
+    if (node.children) flatten(node.children, node.id, result);
   }
   return result;
 }
@@ -90,7 +90,7 @@ function equalFields(value: unknown, other: unknown): boolean {
     keys.length === Object.keys(other).length &&
     keys.every(
       (key) =>
-        Object.getOwnPropertyDescriptor(other, key) !== undefined &&
+        Object.prototype.propertyIsEnumerable.call(other, key) &&
         equalFields(value[key], other[key]),
     )
   );
@@ -180,19 +180,23 @@ export function compareContexts(
     if (!after.has(id)) removedIds.add(id);
   }
 
-  for (const [id, item] of [...after].sort(([a], [b]) => a.localeCompare(b))) {
-    if (!addedIds.has(id) || (item.parentId !== null && addedIds.has(item.parentId))) continue;
+  for (const id of addedIds) {
+    const item = after.get(id);
+    if (!item || (item.parentId !== null && addedIds.has(item.parentId))) continue;
     added.push({ id, parentId: item.parentId, index: item.index, node: item.node });
   }
-  for (const [id, item] of [...before].sort(([a], [b]) => a.localeCompare(b))) {
-    if (!removedIds.has(id) || (item.parentId !== null && removedIds.has(item.parentId))) continue;
+  for (const id of removedIds) {
+    const item = before.get(id);
+    if (!item || (item.parentId !== null && removedIds.has(item.parentId))) continue;
     removed.push({ id, parentId: item.parentId, index: item.index });
   }
 
-  for (const [id, item] of [...after].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [id, item] of after) {
     const previous = before.get(id);
-    if (!previous || addedIds.has(id)) continue;
-    if (!same(nodeProperties(previous.node), nodeProperties(item.node))) {
+    if (!previous) continue;
+    const a = previous.node.children ? nodeProperties(previous.node) : previous.node;
+    const b = item.node.children ? nodeProperties(item.node) : item.node;
+    if (!same(a, b)) {
       updated.push({
         id,
         parentId: item.parentId,
@@ -205,6 +209,13 @@ export function compareContexts(
       moved.push({ id, from: position(previous), to: position(item) });
     }
   }
+
+  // Most edits touch only a few nodes. Sort the emitted records, not both trees.
+  const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
+  added.sort(byId);
+  removed.sort(byId);
+  updated.sort(byId);
+  moved.sort(byId);
 
   const assetChanges = changedAssetIds(
     baseline,

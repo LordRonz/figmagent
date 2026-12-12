@@ -55,7 +55,9 @@ Rules:
 
 Use **Download handoff** when the receiving agent needs the FIGM file and its screenshots, vectors, or original raster files. The ZIP is created locally after every required asset exports successfully. Extraction warnings remain in `design.figm`; a failed asset export leaves no partial download and can be retried.
 
-Open **Assets** to copy or download individual companion assets. Where image clipboard access is available, **Copy** places a PNG image on the clipboard. In Figma desktop, choose **Select layer**: the plugin selects the asset’s source layer and closes. Press **⌘⇧C** (Mac) or **Ctrl+Shift+C** (Windows) to use Figma’s native **Copy as PNG**, then paste into your app. This copies the rendered layer, including crops and effects, rather than the original image bytes. A denied direct clipboard write also selects the layer for native copying. **Copy SVG** copies vector source code as text. **Download** preserves the original asset bytes. Copying never downloads an HTML page or requires a helper.
+The plugin keeps the last completed archive in memory if it is at most 16 MiB. Repeat downloads reuse that archive until the plugin detects a design change or you change the selection, page, or export options.
+
+Open **Assets** to copy or download individual companion assets. The panel loads 50 entries at a time. Use **Previous** and **Next** to browse larger sets. Where image clipboard access is available, **Copy** places a PNG image on the clipboard. In Figma desktop, choose **Select layer**: the plugin selects the asset’s source layer and closes. Press **⌘⇧C** (Mac) or **Ctrl+Shift+C** (Windows) to use Figma’s native **Copy as PNG**, then paste into your app. This copies the rendered layer, including crops and effects, rather than the original image bytes. A denied direct clipboard write also selects the layer for native copying. **Copy SVG** copies vector source code as text. **Download** preserves the original asset bytes. Copying never downloads an HTML page or requires a helper.
 
 After a successful **Copy for AI** or **Download handoff**, **Copy changes** compares the current canonical selection with that one in-memory baseline. It reports additions, removals, property replacements, moves, child reordering, and complete current definition tables. The baseline is scoped to the page, selected roots, and export options; changing any of those requires a new full handoff. See the [FIGM delta format](docs/FIGM-delta.md) for replacement semantics and asset-change handling.
 
@@ -86,6 +88,7 @@ npm run benchmark   # o200k_base token comparison
 npm run benchmark:performance # ZIP/checksum timings, including copies into Wasm
 npm run benchmark:copy # FIGM formatting
 npm run benchmark:handoff # extraction through ZIP for repeated icons, with mocked Figma exports
+npm run benchmark:plugin # selection, text copy, handoff and repeat download with a mock host
 npm run benchmark:logic # 2k/10k/20k-layer CPU benchmarks, including Wasm copies
 npm run test:rust    # Rust checksum and snapshot hash checks
 npm run build       # dist/code.js and dist/ui.html
@@ -94,7 +97,9 @@ npm run format      # Biome formatting
 npm run check       # lint, format check, typecheck, tests, and production build
 ```
 
-The benchmark enforces at least 60% median token savings against pretty JSON, rejects `FIGM/1` if it becomes materially larger than compact JSON, and asserts that core implementation signals survive compaction. Current representative fixtures cover Auto Layout, absolute geometry, mixed rich text, gradients, effects, variables, instances, variants, hidden content, interactions, escaping, warnings, and assets.
+`benchmark:plugin` reports medians of five runs after warmup. Each run selects a new revision, runs Copy for AI or Copy JSON, then downloads the handoff twice. The benchmark includes structured cloning of plugin responses, UI element creation counts, and ZIP generation. It mocks Figma exports, the DOM, clipboard access, and download clicks. It excludes real rendering and disk writes.
+
+`npm run benchmark` enforces at least 60% median token savings against pretty JSON, rejects `FIGM/1` if it becomes materially larger than compact JSON, and asserts that core implementation signals survive compaction. Current representative fixtures cover Auto Layout, absolute geometry, mixed rich text, gradients, effects, variables, instances, variants, hidden content, interactions, escaping, warnings, and assets.
 
 Handoff ZIP checksums and snapshot hashing run in a small Rust/Wasm module embedded in `dist/ui.html`. Initialization starts when context generation or a handoff is requested, alongside Figma API work. Until Wasm is ready, or if initialization fails, snapshots use JavaScript; ZIP packaging waits for initialization and falls back on failure. Snapshot hashing reuses already serialized JSON and preserves existing snapshot IDs. Change comparison reuses those IDs and tracks affected ancestors instead of repeatedly scanning the whole tree for every asset. No network fetch is required. See [Rust/Wasm performance and scope](docs/rust-wasm.md) for measurements and the boundary imposed by Figma's plugin runtime.
 

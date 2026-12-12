@@ -4,7 +4,7 @@ import test from "node:test";
 import { assignAssetFilenames, retainedAssetIds, retainedAssets } from "../src/assets";
 import { compareContexts, serializeDelta } from "../src/delta";
 import { createVirtualRoot, sniffImage } from "../src/extract";
-import type { PluginToUiMessage, UiToPluginMessage } from "../src/messages";
+import { type PluginToUiMessage, type UiToPluginMessage, uiOutput } from "../src/messages";
 import {
   countNodes,
   isRecord,
@@ -31,6 +31,9 @@ test("normalizes colors, floating point values, keys, and special values", () =>
     '{\n  "a": {\n    "a": 3,\n    "z": 2\n  },\n  "z": 1\n}',
   );
   assert.equal(sanitizeFilename(" Card / Lögö! "), "card-logo");
+  const nested = JSON.parse('{"a":{"z":2,"__proto__":3,"a":1},"b":[{"y":2,"x":1}]}');
+  assert.equal(stableStringify(nested, 0), '{"a":{"__proto__":3,"a":1,"z":2},"b":[{"x":1,"y":2}]}');
+  assert.deepEqual(Object.keys(nested.a), ["z", "__proto__", "a"]);
 });
 
 test("serializes deterministic valid JSON without losing the canonical model", () => {
@@ -675,13 +678,13 @@ test("AI loading follows generation and clipboard work, and clears on interrupti
   assert.ok(request?.type === "GENERATE");
   const context = fixtureContext();
   const ai = serializeForAi(context);
-  const output = {
+  const output = uiOutput({
     context,
     ai,
     figm: serializeFigm(context),
     json: serializeJson(context),
     nodeCount: 4,
-  };
+  });
   const result = send({
     ...request,
     type: "RESULT",
@@ -694,6 +697,10 @@ test("AI loading follows generation and clipboard work, and clears on interrupti
   await result;
   assert.equal(get("status").textContent, "Copied FIGM/1 context · baseline updated");
   assert.equal(copied, ai);
+  assert.ok(
+    !created.some((el) => el.getAttribute("aria-label")?.startsWith("Download ")),
+    "closed panel creates no asset buttons",
+  );
   idle();
 
   let treeReads = 0;
@@ -722,13 +729,13 @@ test("AI loading follows generation and clipboard work, and clears on interrupti
   await send({
     ...changeRequest,
     type: "RESULT",
-    output: {
+    output: uiOutput({
       context: edited,
       figm: serializeFigm(edited),
       ai: serializeForAi(edited),
       json: serializeJson(edited),
       nodeCount: 4,
-    },
+    }),
   });
   assert.equal(get("status").textContent, "Companion assets changed; download a new handoff");
   assert.equal(copied, ai);
@@ -839,13 +846,13 @@ test("AI loading follows generation and clipboard work, and clears on interrupti
   await send({
     ...assetsRequest,
     type: "RESULT",
-    output: {
+    output: uiOutput({
       context,
       ai,
       figm: serializeFigm(context),
       json: serializeJson(context),
       nodeCount: 4,
-    },
+    }),
   });
   const vector = context.assets.find((asset) => asset.kind === "vector");
   const image = context.assets.find((asset) => asset.kind !== "vector");
@@ -911,20 +918,9 @@ test("AI loading follows generation and clipboard work, and clears on interrupti
     },
   });
   created.length = 0;
+  const previousRequests = sent.length;
   click("prepare");
-  const retryRequest = sent[sent.length - 1];
-  assert.ok(retryRequest?.type === "GENERATE");
-  await send({
-    ...retryRequest,
-    type: "RESULT",
-    output: {
-      context,
-      ai,
-      figm: serializeFigm(context),
-      json: serializeJson(context),
-      nodeCount: 4,
-    },
-  });
+  assert.equal(sent.length, previousRequests, "opening cached assets needs no round trip");
   const directCopy = created.find(
     (element) => element.getAttribute("aria-label") === `Copy ${image.name} as PNG`,
   );
@@ -946,4 +942,53 @@ test("AI loading follows generation and clipboard work, and clears on interrupti
     false,
     "denied writes never download",
   );
+
+  await send({ type: "STALE", revision: 4 });
+  click("prepare");
+  const preview = sent[sent.length - 1];
+  assert.ok(preview?.type === "GENERATE");
+  const many = Array.from({ length: 51 }, (_, i) => ({
+    ...vector,
+    id: `item-${i}`,
+    name: `Icon ${i}`,
+  }));
+  created.length = 0;
+  await send({ ...preview, type: "RESULT", output: { ...output, assets: many } });
+  assert.equal(get("asset-range").textContent, "1–50 of 51");
+  assert.equal(
+    created.filter((el) => el.getAttribute("aria-label")?.startsWith("Download ")).length,
+    50,
+  );
+  click("asset-next");
+  assert.equal(get("asset-range").textContent, "51–51 of 51");
+  assert.ok(created.some((el) => el.getAttribute("aria-label") === "Download Icon 50"));
+  click("asset-previous");
+  assert.equal(get("asset-range").textContent, "1–50 of 51");
+
+  click("download-handoff");
+  const missing = sent[sent.length - 1];
+  assert.ok(missing?.type === "DOWNLOAD_HANDOFF");
+  const bundle = { output, filename: "handoff.zip", requiredIds: ["a", "b"] };
+  await send({ ...missing, ...bundle, type: "BUNDLE_RESULT" });
+  assert.equal(get("status").textContent, "The handoff was incomplete; retry the download");
+  click("download-handoff");
+  const valid = sent[sent.length - 1];
+  assert.ok(valid?.type === "DOWNLOAD_HANDOFF" && valid.requestId !== missing.requestId);
+  await send({
+    ...valid,
+    type: "BUNDLE_ASSETS",
+    assets: [
+      { id: "a", filename: "assets/a.svg", mime: "image/svg+xml", data: svg },
+      { id: "b", filename: "assets/b.png", mime: "image/png", data: new Uint8Array([1, 2]) },
+    ],
+  });
+  await send({ ...valid, ...bundle, type: "BUNDLE_RESULT" });
+  const requests = sent.length;
+  click("download-handoff");
+  assert.equal(sent.length, requests, "repeat download uses the complete archive");
+  assert.equal(created.filter((el) => el.download === "handoff.zip").length, 2);
+  await send({ type: "STALE", revision: 5 });
+  click("download-handoff");
+  assert.equal(sent.length, requests + 1, "a stale archive is never reused");
+  assert.equal(sent[sent.length - 1]?.type, "DOWNLOAD_HANDOFF");
 });

@@ -19,15 +19,10 @@ function byte(value: number): string {
 }
 
 function color(value: Record<string, unknown>): string | undefined {
-  const keys = Object.keys(value);
-  if (
-    !keys.every((key) => key === "r" || key === "g" || key === "b" || key === "a") ||
-    typeof value.r !== "number" ||
-    typeof value.g !== "number" ||
-    typeof value.b !== "number"
-  ) {
+  if (typeof value.r !== "number" || typeof value.g !== "number" || typeof value.b !== "number")
     return undefined;
-  }
+  if (!Object.keys(value).every((key) => key === "r" || key === "g" || key === "b" || key === "a"))
+    return undefined;
   const alpha = typeof value.a === "number" ? byte(value.a) : "";
   return `#${byte(value.r)}${byte(value.g)}${byte(value.b)}${alpha}`;
 }
@@ -43,10 +38,12 @@ export function normalizeValue(value: unknown): JsonValue | undefined {
   if (typeof value === "number") return round(value);
   if (typeof value === "symbol") return "mixed";
   if (Array.isArray(value)) {
-    return value.flatMap((item) => {
+    const result: JsonValue[] = [];
+    for (const item of value) {
       const normalized = normalizeValue(item);
-      return normalized === undefined ? [] : [normalized];
-    });
+      if (normalized !== undefined) result.push(normalized);
+    }
+    return result;
   }
   if (isRecord(value)) {
     const normalizedColor = color(value);
@@ -73,11 +70,29 @@ export function stableStringify(value: JsonValue | object, space = 2): string {
 function sortDeep(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortDeep);
   if (!isRecord(value)) return value;
-  return Object.fromEntries(
-    Object.keys(value)
-      .sort()
-      .map((key) => [key, sortDeep(value[key])]),
-  );
+  const keys = Object.keys(value);
+  // Normalized records are already sorted. Reuse them if their children also
+  // need no changes. Keep "__proto__" as a data key when copying.
+  let previous = "";
+  for (const key of keys) {
+    if (key < previous) {
+      keys.sort();
+      const sorted: Record<string, unknown> = keys.includes("__proto__") ? Object.create(null) : {};
+      for (const name of keys) sorted[name] = sortDeep(value[name]);
+      return sorted;
+    }
+    previous = key;
+  }
+  let copy: Record<string, unknown> | undefined;
+  for (const key of keys) {
+    const child = value[key];
+    const sorted = sortDeep(child);
+    if (child !== sorted) {
+      copy ??= { ...value };
+      copy[key] = sorted;
+    }
+  }
+  return copy ?? value;
 }
 
 export function sanitizeFilename(value: string): string {

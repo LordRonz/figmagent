@@ -1,6 +1,7 @@
 import { retainedAssets } from "./assets";
 import { exportAsset, extractSelection, prepareHandoffAssets } from "./extract";
-import type { PluginToUiMessage, UiToPluginMessage } from "./messages";
+import { type PluginToUiMessage, type UiToPluginMessage, uiOutput } from "./messages";
+import { sanitizeFilename } from "./plain";
 import type { ExportOptions, GeneratedOutput } from "./types";
 
 declare const __html__: string;
@@ -29,14 +30,16 @@ let revision = 0;
 let watchedNodeIds = new Set<string>();
 let watchedHasInstance = false;
 
-function refreshWatchedNodes(): void {
+function refreshWatchedNodes(index?: Map<string, SceneNode>): void {
   const ids = new Set<string>();
   let hasInstance = false;
   for (const root of figma.currentPage.selection) {
     ids.add(root.id);
     if (root.type === "INSTANCE") hasInstance = true;
-    if ("findAll" in root) {
+    index?.set(root.id, root);
+    if (index && "findAll" in root) {
       for (const child of root.findAll()) {
+        index.set(child.id, child);
         ids.add(child.id);
         if (child.type === "INSTANCE") hasInstance = true;
       }
@@ -47,7 +50,7 @@ function refreshWatchedNodes(): void {
       ancestor = ancestor.parent;
     }
   }
-  for (const id of Object.keys(cache?.output.context.definitions.components ?? {})) ids.add(id);
+
   watchedNodeIds = ids;
   watchedHasInstance = hasInstance;
 }
@@ -118,10 +121,14 @@ async function generatedOutput(
 ): Promise<GeneratedOutput> {
   if (!isCurrent(requestRevision, scopeKey, options)) throw new StaleRequest();
   if (cache?.key === scopeKey && cache.revision === requestRevision) return cache.output;
-  const output = await extractSelection(options);
+  // Track detached/deleted descendants before the first async read. Reuse this
+  // index for extraction and release live node references when it completes.
+  const index = new Map<string, SceneNode>();
+  refreshWatchedNodes(index);
+  const output = await extractSelection(options, index);
   if (!isCurrent(requestRevision, scopeKey, options)) throw new StaleRequest();
   cache = { key: scopeKey, revision: requestRevision, output };
-  refreshWatchedNodes();
+  for (const id of Object.keys(output.context.definitions.components)) watchedNodeIds.add(id);
   return output;
 }
 
@@ -167,7 +174,7 @@ figma.ui.onmessage = async (message: UiToPluginMessage) => {
         requestId: message.requestId,
         revision: message.revision,
         scopeKey: message.scopeKey,
-        output,
+        output: uiOutput(output),
       });
     } catch (error) {
       if (
@@ -184,7 +191,9 @@ figma.ui.onmessage = async (message: UiToPluginMessage) => {
     try {
       const output = await generatedOutput(message.options, message.revision, message.scopeKey);
       if (!isCurrent(message.revision, message.scopeKey, message.options)) throw new StaleRequest();
-      const total = retainedAssets(output.context).length;
+      const required = retainedAssets(output.context);
+      const total = required.length;
+      let lastProgress = Date.now();
       post({
         type: "BUNDLE_PROGRESS",
         requestId: message.requestId,
@@ -194,42 +203,61 @@ figma.ui.onmessage = async (message: UiToPluginMessage) => {
         completed: 0,
         total,
       });
-      const assets = await prepareHandoffAssets(output, (progress) => {
-        if (!isCurrent(message.revision, message.scopeKey, message.options))
-          throw new StaleRequest();
-        post({
-          type: "BUNDLE_PROGRESS",
-          requestId: message.requestId,
-          revision: message.revision,
-          scopeKey: message.scopeKey,
-          phase: "assets",
-          completed: progress.completed,
-          total: progress.total,
-        });
-      });
+      const assets = await prepareHandoffAssets(
+        output,
+        (progress) => {
+          if (revision !== message.revision) throw new StaleRequest();
+          const now = Date.now();
+          if (progress.completed !== total && now - lastProgress < 80) return;
+          lastProgress = now;
+          post({
+            type: "BUNDLE_PROGRESS",
+            requestId: message.requestId,
+            revision: message.revision,
+            scopeKey: message.scopeKey,
+            phase: "assets",
+            completed: progress.completed,
+            total: progress.total,
+          });
+        },
+        required,
+      );
       if (!isCurrent(message.revision, message.scopeKey, message.options)) throw new StaleRequest();
-      cache = { key: message.scopeKey, revision: message.revision, output };
-      refreshWatchedNodes();
-      for (const asset of assets) {
-        if (!isCurrent(message.revision, message.scopeKey, message.options))
-          throw new StaleRequest();
+      // Bound both item count and payload size. No asynchronous work occurs
+      // between this revision check and posting the final result.
+      for (let start = 0; start < assets.length; ) {
+        let end = start;
+        let size = 0;
+        while (end < assets.length && end - start < 128) {
+          const data = assets[end]?.data;
+          const bytes = typeof data === "string" ? data.length * 2 : (data?.length ?? 0);
+          if (end > start && size + bytes > 2 * 1024 * 1024) break;
+          size += bytes;
+          end++;
+        }
         post({
-          type: "BUNDLE_ASSET",
+          type: "BUNDLE_ASSETS",
           requestId: message.requestId,
           revision: message.revision,
           scopeKey: message.scopeKey,
-          assetId: asset.id,
-          filename: asset.filename,
-          mime: asset.mime,
-          data: asset.data,
+          assets: assets.slice(start, end),
         });
+        start = end;
       }
+      const root = output.context.roots[0];
+      const name = message.options.omitLayerNames
+        ? "handoff"
+        : root && root.type !== "SELECTION"
+          ? (root.name ?? root.id)
+          : output.context.source.document;
       post({
         type: "BUNDLE_RESULT",
+        requiredIds: required.map((asset) => asset.id),
+        filename: `${sanitizeFilename(name)}.zip`,
         requestId: message.requestId,
         revision: message.revision,
         scopeKey: message.scopeKey,
-        output,
+        output: uiOutput(output),
       });
     } catch (error) {
       if (

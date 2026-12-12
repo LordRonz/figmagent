@@ -1,4 +1,23 @@
-import type { AssetDescriptor, ExportOptions, GeneratedOutput } from "./types";
+import type {
+  AssetDescriptor,
+  ExportOptions,
+  ExportWarning,
+  GeneratedOutput,
+  PreparedAsset,
+} from "./types";
+
+// The tree is already in canonical JSON. Only changes need to parse it in the UI.
+export interface UiOutput {
+  figm: string;
+  json: string;
+  nodeCount: number;
+  assets: AssetDescriptor[];
+  warnings: ExportWarning[];
+}
+
+export function uiOutput({ figm, json, nodeCount, context }: GeneratedOutput): UiOutput {
+  return { figm, json, nodeCount, assets: context.assets, warnings: context.warnings };
+}
 
 export type UiToPluginMessage =
   | { type: "READY" }
@@ -36,7 +55,7 @@ export type PluginToUiMessage =
       requestId: number;
       revision: number;
       scopeKey: string;
-      output: GeneratedOutput;
+      output: UiOutput;
     }
   | { type: "STALE"; requestId?: number; revision: number; scopeKey?: string }
   | {
@@ -58,20 +77,19 @@ export type PluginToUiMessage =
       total: number;
     }
   | {
-      type: "BUNDLE_ASSET";
+      type: "BUNDLE_ASSETS";
       requestId: number;
       revision: number;
       scopeKey: string;
-      assetId: string;
-      filename: string;
-      mime: string;
-      data: Uint8Array | string;
+      assets: PreparedAsset[];
     }
   | {
       type: "BUNDLE_RESULT";
+      requiredIds: string[];
+      filename: string;
       requestId: number;
       revision: number;
       scopeKey: string;
-      output: GeneratedOutput;
+      output: UiOutput;
     }
   | { type: "ERROR"; requestId?: number; message: string };

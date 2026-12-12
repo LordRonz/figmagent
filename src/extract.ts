@@ -185,13 +185,18 @@ function descendants(root: SceneNode): SceneNode[] {
 }
 
 function selectedRoots(): SceneNode[] {
-  return [...figma.currentPage.selection].sort((a, b) => {
-    const ay = a.absoluteBoundingBox?.y ?? 0;
-    const by = b.absoluteBoundingBox?.y ?? 0;
-    const ax = a.absoluteBoundingBox?.x ?? 0;
-    const bx = b.absoluteBoundingBox?.x ?? 0;
-    return ay - by || ax - bx || a.id.localeCompare(b.id);
-  });
+  const selection = figma.currentPage.selection;
+  if (selection.length < 2) return [...selection];
+  // Reading geometry crosses the plugin boundary. Read it once per root.
+  return selection
+    .map((node) => ({ node, box: node.absoluteBoundingBox }))
+    .sort(
+      (a, b) =>
+        (a.box?.y ?? 0) - (b.box?.y ?? 0) ||
+        (a.box?.x ?? 0) - (b.box?.x ?? 0) ||
+        a.node.id.localeCompare(b.node.id),
+    )
+    .map(({ node }) => node);
 }
 
 function collectAliases(value: unknown, result = new Set<string>()): Set<string> {
@@ -307,8 +312,13 @@ function resolveNodeStyles(
   actual: SceneNode | undefined,
   state: ExtractionState,
 ): Promise<void>[] {
-  const { children: _children, ...local } = raw;
-  const styleIds = collectStyleIds(local);
+  const styleIds = new Set<string>();
+  for (const key of Object.keys(raw)) {
+    if (key === "children") continue;
+    const child = raw[key];
+    if (typeof child === "string" && child && key.endsWith("StyleId")) styleIds.add(child);
+    else if (child && typeof child === "object") collectStyleIds(child, styleIds);
+  }
   for (const key of ["fillStyleId", "strokeStyleId", "effectStyleId", "textStyleId"]) {
     const id = actualValue(actual, key);
     if (typeof id === "string" && id) styleIds.add(id);
@@ -523,8 +533,7 @@ async function extractPluginMetadata(
   }
 
   const reactions = normalizeValue(actualValue(actual, "reactions"));
-  const rawInteractions = normalizeValue(raw.interactions);
-  const interactionValue = reactions ?? rawInteractions;
+  const interactionValue = reactions ?? normalizeValue(raw.interactions);
   if (Array.isArray(interactionValue) && interactionValue.length)
     result.interactions = interactionValue;
 
@@ -533,7 +542,8 @@ async function extractPluginMetadata(
   const devStatus = normalizeValue(actualValue(actual, "devStatus"));
   if (devStatus !== undefined && devStatus !== null) result.devStatus = devStatus;
 
-  const bindings = normalizeValue(actualValue(actual, "boundVariables") ?? raw.boundVariables);
+  const boundVariables = actualValue(actual, "boundVariables");
+  const bindings = normalizeValue(boundVariables ?? raw.boundVariables);
   if (isRecord(bindings) && Object.keys(bindings).length) result.bindings = bindings as JsonObject;
 
   if (root || actual.type === "INSTANCE" || actual.type === "COMPONENT") {
@@ -544,12 +554,14 @@ async function extractPluginMetadata(
   const refs = addAssets(actual, state);
   if (refs.length) result.assetRefs = refs;
 
-  const variableSource = [raw.boundVariables, actualValue(actual, "boundVariables"), result.text];
-  const variableIds = collectAliases(variableSource);
-  await Promise.all([
-    ...[...variableIds].map((id) => resolveVariable(id, actual, state)),
-    ...resolveNodeStyles(raw, actual, state),
-  ]);
+  const tasks: Promise<void>[] = [];
+  if (raw.boundVariables || boundVariables || result.text) {
+    for (const id of collectAliases([raw.boundVariables, boundVariables, result.text])) {
+      tasks.push(resolveVariable(id, actual, state));
+    }
+  }
+  for (const task of resolveNodeStyles(raw, actual, state)) tasks.push(task);
+  if (tasks.length) await Promise.all(tasks);
   return result;
 }
 
@@ -586,7 +598,8 @@ async function normalizeNode(
   if (finalComponent) result.component = finalComponent;
   Object.assign(result, metadata);
 
-  const rawChildren = Array.isArray(raw.children) ? raw.children.filter(isRecord) : [];
+  if (!Array.isArray(raw.children) || !raw.children.length) return result;
+  const rawChildren = raw.children.filter(isRecord);
   const children = (
     await Promise.all(rawChildren.map((child) => normalizeNode(child, actualById, state)))
   ).filter((child): child is DesignNode => child !== null);
@@ -706,7 +719,10 @@ export function createVirtualRoot(roots: DesignNode[], bounds: RootBounds[]): De
   };
 }
 
-export async function extractSelection(options: ExportOptions): Promise<GeneratedOutput> {
+export async function extractSelection(
+  options: ExportOptions,
+  selectionIndex?: Map<string, SceneNode>,
+): Promise<GeneratedOutput> {
   const selected = selectedRoots();
   if (!selected.length) throw new Error("Select at least one Figma layer or frame");
   const state = initialState(options);
@@ -735,7 +751,8 @@ export async function extractSelection(options: ExportOptions): Promise<Generate
             node.id,
           );
         }
-        const actualById = new Map(descendants(node).map((item) => [item.id, item]));
+        const actualById =
+          selectionIndex ?? new Map(descendants(node).map((item) => [item.id, item]));
         const root = await normalizeNode(raw.value, actualById, state, true);
         if (root) {
           const box = node.absoluteBoundingBox;
@@ -842,29 +859,44 @@ export interface AssetExportProgress {
   total: number;
 }
 
-const HANDOFF_BATCH_SIZE = 4;
+const HANDOFF_CONCURRENCY = 4;
 
 export async function prepareHandoffAssets(
   output: GeneratedOutput,
   onProgress?: (progress: AssetExportProgress) => void,
+  required = retainedAssets(output.context),
 ): Promise<PreparedAsset[]> {
-  const required = retainedAssets(output.context);
   const exported: { asset: AssetDescriptor; result: Awaited<ReturnType<typeof exportAsset>> }[] =
     [];
-  for (let start = 0; start < required.length; start += HANDOFF_BATCH_SIZE) {
-    const batch = required.slice(start, start + HANDOFF_BATCH_SIZE);
-    const results = await Promise.all(
-      batch.map(async (asset) => {
-        try {
-          return { asset, result: await exportAsset(asset, true) };
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : "The asset could not be exported";
-          throw new Error(`Required asset "${asset.name}" failed: ${detail}`);
-        }
-      }),
+  let next = 0;
+  let completed = 0;
+  let stopped = false;
+  // Refill each slot immediately, even while another screenshot is still rendering.
+  async function worker() {
+    while (!stopped && next < required.length) {
+      const index = next++;
+      const asset = required[index];
+      if (!asset) return;
+      try {
+        exported[index] = { asset, result: await exportAsset(asset, true) };
+      } catch (error) {
+        stopped = true;
+        const detail = error instanceof Error ? error.message : "The asset could not be exported";
+        throw new Error(`Required asset "${asset.name}" failed: ${detail}`);
+      }
+      if (stopped) return;
+      completed++;
+      if (completed % HANDOFF_CONCURRENCY === 0 || completed === required.length) {
+        onProgress?.({ completed, total: required.length });
+      }
+    }
+  }
+  try {
+    await Promise.all(
+      Array.from({ length: Math.min(required.length, HANDOFF_CONCURRENCY) }, worker),
     );
-    exported.push(...results);
-    onProgress?.({ completed: exported.length, total: required.length });
+  } finally {
+    stopped = true;
   }
 
   if (

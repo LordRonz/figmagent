@@ -1,4 +1,3 @@
-import { retainedAssets } from "./assets";
 import {
   type PendingTextCopy,
   startTextCopy,
@@ -6,11 +5,12 @@ import {
   writeAssetToClipboard,
 } from "./clipboard";
 import { compareContexts, serializeDelta } from "./delta";
-import type { PluginToUiMessage, UiToPluginMessage } from "./messages";
-import { groupWarnings, sanitizeFilename } from "./plain";
-import type { AssetDescriptor, DesignContext, ExportOptions, GeneratedOutput } from "./types";
+import type { PluginToUiMessage, UiOutput, UiToPluginMessage } from "./messages";
+import { groupWarnings } from "./plain";
+import { AI_PREAMBLE } from "./serialize";
+import type { AssetDescriptor, DesignContext, ExportOptions } from "./types";
 import { handoffChecksum, prewarmWasm, snapshotFromJson } from "./wasm";
-import { createZip } from "./zip";
+import { createZip, type ZipEntry } from "./zip";
 
 const element = <T extends HTMLElement>(id: string): T => {
   const found = document.getElementById(id);
@@ -40,7 +40,13 @@ const outputMeta = element<HTMLElement>("output-meta");
 const preview = element<HTMLElement>("preview");
 const warningsPanel = element<HTMLElement>("warnings-panel");
 const warningsList = element<HTMLUListElement>("warnings");
-const assetsPanel = element<HTMLElement>("assets-panel");
+const assetsPanel = element<HTMLDetailsElement>("assets-panel");
+const assetPages = element<HTMLElement>("asset-pages");
+const previousPage = element<HTMLButtonElement>("asset-previous");
+const nextPage = element<HTMLButtonElement>("asset-next");
+const assetRange = element<HTMLElement>("asset-range");
+const pageSize = 50;
+let assetStart = 0;
 const assetsList = element<HTMLUListElement>("assets");
 const assetClipboardNotice = element<HTMLElement>("asset-clipboard-notice");
 
@@ -84,8 +90,12 @@ const bundleAssets = new Map<number, Map<string, BundleAsset>>();
 let hasSelection = false;
 let pageId = "";
 let selectedIds: string[] = [];
-let cachedOutput: GeneratedOutput | undefined;
+let scopeKeyCache = "";
+let cachedOutput: UiOutput | undefined;
 let cachedScopeKey = "";
+// Keep at most one small completed archive for repeat downloads of this revision.
+const maxCachedArchiveBytes = 16 * 1024 * 1024;
+let cachedArchive: { filename: string; blob: Blob } | undefined;
 let baseline: Baseline | undefined;
 
 function post(message: UiToPluginMessage): void {
@@ -101,14 +111,16 @@ function options(): ExportOptions {
 }
 
 function currentScopeKey(): string {
+  if (scopeKeyCache) return scopeKeyCache;
   const current = options();
-  return JSON.stringify([
+  scopeKeyCache = JSON.stringify([
     pageId,
     [...selectedIds].sort(),
     current.includeHidden,
     current.includeAllVariantsAndModes,
     current.omitLayerNames === true,
   ]);
+  return scopeKeyCache;
 }
 
 function currentAction(action: PendingAction, scopeKey: string, revision: number): boolean {
@@ -147,7 +159,7 @@ function setActionState(disabled: boolean): void {
   downloadHandoffButton.disabled = disabled || !hasSelection;
   prepare.disabled = disabled || !hasSelection;
   downloadFromNotice.disabled = disabled || !hasSelection;
-  for (const button of assetsList.querySelectorAll("button")) button.disabled = disabled;
+  assetsPanel.inert = disabled;
 }
 
 function setBusy(message: string, aiLabel?: string): void {
@@ -177,6 +189,9 @@ function setError(message: string): void {
 
 function clearOutput(): void {
   cachedOutput = undefined;
+  cachedArchive = undefined;
+  assetsList.replaceChildren();
+  warningsList.replaceChildren();
   cachedScopeKey = "";
   outputPanel.classList.add("hidden");
   warningsPanel.classList.add("hidden");
@@ -184,6 +199,7 @@ function clearOutput(): void {
 }
 
 function invalidateView(): void {
+  scopeKeyCache = "";
   viewRevision += 1;
   for (const action of pending.values()) {
     if (action.kind === "asset") action.reject(new Error("The design changed; generate again."));
@@ -226,6 +242,12 @@ async function copyText(text: string): Promise<void> {
 }
 
 function requestGenerate(kind: ActionKind): void {
+  if (kind === "preview" && cachedOutput && cachedScopeKey === currentScopeKey()) {
+    assetsPanel.open = true;
+    renderAssetPage();
+    setReady("Assets are ready to copy or download", "success");
+    return;
+  }
   void prewarmWasm();
   const id = ++requestId;
   const scopeKey = currentScopeKey();
@@ -243,6 +265,16 @@ function requestGenerate(kind: ActionKind): void {
 }
 
 function requestHandoff(): void {
+  if (cachedArchive && cachedOutput && cachedScopeKey === currentScopeKey()) {
+    try {
+      downloadBlob(cachedArchive.filename, cachedArchive.blob);
+      establishBaseline(cachedOutput, cachedScopeKey);
+      setReady(`Downloaded ${cachedArchive.filename} · baseline updated`, "success");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Download failed");
+    }
+    return;
+  }
   void handoffChecksum();
   const id = ++requestId;
   const scopeKey = currentScopeKey();
@@ -260,7 +292,7 @@ function requestHandoff(): void {
 
 async function copyOutput(
   kind: "ai" | "json",
-  output: GeneratedOutput,
+  output: UiOutput,
   scopeKey: string,
   actionRevision: number,
   actionViewRevision: number,
@@ -272,7 +304,7 @@ async function copyOutput(
     actionViewRevision === viewRevision;
   setBusy("Copying design context…", kind === "ai" ? "Copying…" : undefined);
   try {
-    const text = kind === "ai" ? output.ai : output.json;
+    const text = kind === "ai" ? AI_PREAMBLE + output.figm : output.json;
     const copied = clipboard ? await clipboard.finish(text) : false;
     if (!isCurrent()) return;
     if (!copied) await copyText(text);
@@ -288,9 +320,9 @@ async function copyOutput(
 }
 
 function establishBaseline(
-  output: GeneratedOutput,
+  output: UiOutput,
   scopeKey: string,
-  snapshot = snapshotFromJson(output.json),
+  snapshot = baseline?.json === output.json ? baseline.snapshot : snapshotFromJson(output.json),
 ): void {
   baseline = { json: output.json, scopeKey, snapshot };
   companionNotice.classList.add("hidden");
@@ -298,7 +330,7 @@ function establishBaseline(
 }
 
 async function copyChanges(
-  output: GeneratedOutput,
+  output: UiOutput,
   scopeKey: string,
   actionRevision: number,
   actionViewRevision: number,
@@ -310,10 +342,14 @@ async function copyChanges(
   const delta =
     baseline.json === output.json
       ? undefined
-      : compareContexts(JSON.parse(baseline.json) as DesignContext, output.context, {
-          baseline: baseline.snapshot,
-          current: snapshotFromJson(output.json),
-        });
+      : compareContexts(
+          JSON.parse(baseline.json) as DesignContext,
+          JSON.parse(output.json) as DesignContext,
+          {
+            baseline: baseline.snapshot,
+            current: snapshotFromJson(output.json),
+          },
+        );
   if (!delta?.changed) {
     companionNotice.classList.add("hidden");
     setReady("No changes to copy");
@@ -325,9 +361,9 @@ async function copyChanges(
     return;
   }
   const deltaText = serializeDelta(delta);
-  const useFullExport = deltaText.length > output.ai.length;
+  const useFullExport = deltaText.length > AI_PREAMBLE.length + output.figm.length;
   try {
-    await copyText(useFullExport ? output.ai : deltaText);
+    await copyText(useFullExport ? AI_PREAMBLE + output.figm : deltaText);
     if (
       scopeKey !== currentScopeKey() ||
       actionRevision !== pluginRevision ||
@@ -410,7 +446,7 @@ function selectAsset(asset: AssetDescriptor): void {
   post({ type: "SELECT_ASSET", requestId: id, revision: pluginRevision, scopeKey, asset });
 }
 
-function renderOutput(output: GeneratedOutput): void {
+function renderOutput(output: UiOutput): void {
   outputPanel.classList.remove("hidden");
   outputMeta.replaceChildren();
   const metrics: Array<readonly [string, string]> = [
@@ -434,8 +470,8 @@ function renderOutput(output: GeneratedOutput): void {
       : output.figm;
 
   warningsList.replaceChildren();
-  warningsPanel.classList.toggle("hidden", output.context.warnings.length === 0);
-  for (const warning of groupWarnings(output.context.warnings)) {
+  warningsPanel.classList.toggle("hidden", output.warnings.length === 0);
+  for (const warning of groupWarnings(output.warnings)) {
     const item = document.createElement("li");
     item.className = "warning";
     const code = document.createElement("span");
@@ -450,13 +486,39 @@ function renderOutput(output: GeneratedOutput): void {
   }
 
   assetsList.replaceChildren();
+  assetStart = 0;
+  if (assetsPanel.open) renderAssetPage();
+  assetsPanel.classList.toggle("hidden", output.assets.length === 0);
+}
+
+assetsPanel.addEventListener("toggle", () => {
+  if (assetsPanel.open && !assetsList.childElementCount) renderAssetPage();
+});
+previousPage.addEventListener("click", () => {
+  assetStart -= pageSize;
+  renderAssetPage();
+});
+nextPage.addEventListener("click", () => {
+  assetStart += pageSize;
+  renderAssetPage();
+});
+
+function renderAssetPage(): void {
+  const output = cachedOutput;
+  if (!output) return;
+  assetsList.replaceChildren();
+  const total = output.assets.length;
+  const end = Math.min(assetStart + pageSize, total);
+  previousPage.disabled = assetStart === 0;
+  nextPage.disabled = end === total;
+  assetPages.classList.toggle("hidden", total <= pageSize);
+  assetRange.textContent = `${assetStart + 1}–${end} of ${total}`;
   const canCopyImages = supportsClipboardWrite();
   assetClipboardNotice.classList.toggle(
     "hidden",
-    canCopyImages || !output.context.assets.some((asset) => asset.kind !== "vector"),
+    canCopyImages || !output.assets.some((asset) => asset.kind !== "vector"),
   );
-  assetsPanel.classList.toggle("hidden", output.context.assets.length === 0);
-  for (const asset of output.context.assets) {
+  for (const asset of output.assets.slice(assetStart, end)) {
     const item = document.createElement("li");
     item.className = "asset";
     const kind = document.createElement("span");
@@ -514,7 +576,10 @@ function renderOutput(output: GeneratedOutput): void {
 
 function download(filename: string, mime: string, data: Uint8Array | string): void {
   const part = typeof data === "string" ? data : (new Uint8Array(data).buffer as ArrayBuffer);
-  const blob = new Blob([part], { type: mime });
+  downloadBlob(filename, new Blob([part], { type: mime }));
+}
+
+function downloadBlob(filename: string, blob: Blob): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -527,13 +592,13 @@ function download(filename: string, mime: string, data: Uint8Array | string): vo
 
 async function finishHandoff(
   id: number,
-  output: GeneratedOutput,
+  message: Extract<PluginToUiMessage, { type: "BUNDLE_RESULT" }>,
   action: Extract<PendingAction, { kind: "handoff" }>,
 ): Promise<void> {
   const files = bundleAssets.get(id);
   if (!files || !currentAction(action, action.scopeKey, action.revision)) return;
-  const required = retainedAssets(output.context);
-  if (files.size !== required.length || required.some((asset) => !files.has(asset.id))) {
+  const { output, requiredIds, filename } = message;
+  if (files.size !== requiredIds.length || requiredIds.some((id) => !files.has(id))) {
     setError("The handoff was incomplete; retry the download");
     return;
   }
@@ -541,26 +606,21 @@ async function finishHandoff(
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   if (!currentAction(action, action.scopeKey, action.revision)) return;
   try {
-    const entries = [
-      { name: "design.figm", data: output.figm },
-      ...[...files.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([, file]) => ({ name: file.filename, data: file.data })),
-    ];
+    const entries: ZipEntry[] = [{ name: "design.figm", data: output.figm }];
+    for (const assetId of requiredIds) {
+      const file = files.get(assetId);
+      if (file) entries.push({ name: file.filename, data: file.data });
+    }
     const checksumFor = await handoffChecksum();
     if (!currentAction(action, action.scopeKey, action.revision)) return;
     const archive = createZip(entries, checksumFor);
-    const root = output.context.roots[0];
-    const name = options().omitLayerNames
-      ? "handoff"
-      : root && root.type !== "SELECTION"
-        ? (root.name ?? root.id)
-        : output.context.source.document;
-    const filename = `${sanitizeFilename(name)}.zip`;
-    download(filename, "application/zip", archive);
+    const blob = new Blob([archive], { type: "application/zip" });
+    downloadBlob(filename, blob);
     if (!currentAction(action, action.scopeKey, action.revision)) return;
+    cachedArchive = blob.size <= maxCachedArchiveBytes ? { filename, blob } : undefined;
     cachedOutput = output;
     cachedScopeKey = action.scopeKey;
+    renderOutput(output);
     establishBaseline(output, action.scopeKey);
     setReady(`Downloaded ${filename} · baseline updated`, "success");
   } catch (error) {
@@ -665,15 +725,12 @@ window.onmessage = async (event: MessageEvent<{ pluginMessage?: PluginToUiMessag
     return;
   }
 
-  if (message.type === "BUNDLE_ASSET") {
+  if (message.type === "BUNDLE_ASSETS") {
     const action = pending.get(message.requestId);
     if (action?.kind !== "handoff") return;
     if (!currentAction(action, message.scopeKey, message.revision)) return;
-    bundleAssets.get(message.requestId)?.set(message.assetId, {
-      filename: message.filename,
-      mime: message.mime,
-      data: message.data,
-    });
+    const files = bundleAssets.get(message.requestId);
+    for (const asset of message.assets) files?.set(asset.id, asset);
     return;
   }
 
@@ -682,7 +739,7 @@ window.onmessage = async (event: MessageEvent<{ pluginMessage?: PluginToUiMessag
     if (action?.kind !== "handoff") return;
     if (!currentAction(action, message.scopeKey, message.revision)) return;
     pending.delete(message.requestId);
-    await finishHandoff(message.requestId, message.output, action);
+    await finishHandoff(message.requestId, message, action);
     bundleAssets.delete(message.requestId);
     return;
   }
@@ -701,8 +758,10 @@ window.onmessage = async (event: MessageEvent<{ pluginMessage?: PluginToUiMessag
     if (!action || action.kind === "asset" || action.kind === "handoff") return;
     if (!currentAction(action, message.scopeKey, message.revision)) return;
     pending.delete(message.requestId);
+    cachedArchive = undefined;
     cachedOutput = message.output;
     cachedScopeKey = message.scopeKey;
+    if (action.kind === "preview") assetsPanel.open = true;
     renderOutput(message.output);
     if (action.kind === "preview") {
       setReady("Assets are ready to copy or download", "success");

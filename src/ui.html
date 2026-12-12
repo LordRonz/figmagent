@@ -350,6 +350,7 @@
         min-height: 60px;
         padding: 10px 12px;
       }
+      .asset-pages { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; }
       .asset + .asset { border-top: 1px solid var(--border); }
       .asset-copy { min-width: 0; }
       .asset-actions { display: flex; gap: 6px; }
@@ -533,6 +534,11 @@
         </summary>
         <p id="asset-clipboard-notice" class="asset-clipboard-notice hidden">To copy a real image, choose Select layer. The plugin closes; press ⌘⇧C (Mac) or Ctrl+Shift+C (Windows), then paste. This copies the layer’s appearance, including crops and effects.</p>
         <ul id="assets"></ul>
+        <nav id="asset-pages" class="asset-pages hidden" aria-label="Asset pages">
+          <button type="button" id="asset-previous">Previous</button>
+          <span id="asset-range" aria-live="polite"></span>
+          <button type="button" id="asset-next">Next</button>
+        </nav>
       </details>
     </main>
     <footer class="app-footer">

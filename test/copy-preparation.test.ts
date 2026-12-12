@@ -317,6 +317,11 @@ test("handoff overlaps asset reads with a limit and keeps archive order", async 
     root.assetRefs.push(id);
   }
 
+  let release!: () => void;
+  const slow = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started = 0;
   let active = 0;
   let peak = 0;
   const png = new Uint8Array([137, 80, 78, 71]);
@@ -324,13 +329,18 @@ test("handoff overlaps asset reads with a limit and keeps archive order", async 
     getBytesAsync: async () => {
       active += 1;
       peak = Math.max(peak, active);
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (++started === 1) await slow;
+      else await Promise.resolve();
       active -= 1;
       return png;
     },
   }));
   const progress: number[] = [];
-  const assets = await prepareHandoffAssets(output, ({ completed }) => progress.push(completed));
+  const pending = prepareHandoffAssets(output, ({ completed }) => progress.push(completed));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(started, 8, "other reads keep running while the first slot is blocked");
+  release();
+  const assets = await pending;
 
   assert.equal(peak, 4);
   assert.deepEqual(progress, [4, 8, 9]);
