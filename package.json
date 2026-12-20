@@ -24,7 +24,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",
-    "@figma/plugin-typings": "1.133.0",
+    "@figma/plugin-typings": "1.143.0",
     "@types/node": "26.6.12",
     "esbuild": "0.28.2",
     "gpt-tokenizer": "3.4.0",
