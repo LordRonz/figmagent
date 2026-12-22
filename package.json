@@ -27,7 +27,7 @@
     "@figma/plugin-typings": "1.143.0",
     "@types/node": "26.6.12",
     "esbuild": "0.28.2",
-    "gpt-tokenizer": "3.4.0",
+    "gpt-tokenizer": "4.1.2",
     "typescript": "7.1.2"
   }
 }
