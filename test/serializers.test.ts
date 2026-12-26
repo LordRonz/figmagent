@@ -36,6 +36,16 @@ test("normalizes colors, floating point values, keys, and special values", () =>
   assert.deepEqual(Object.keys(nested.a), ["z", "__proto__", "a"]);
 });
 
+test("preserves prototype-named keys while normalizing nested values", () => {
+  const input = JSON.parse('{"__proto__":{"value":1.23456},"nested":{"__proto__":"label"}}');
+  const normalized = normalizeValue(input);
+  assert.equal(
+    stableStringify(normalized as object, 0),
+    '{"__proto__":{"value":1.235},"nested":{"__proto__":"label"}}',
+  );
+  assert.equal(Object.getPrototypeOf(normalized), Object.prototype);
+});
+
 test("serializes deterministic valid JSON without losing the canonical model", () => {
   const context = fixtureContext();
   const first = serializeJson(context);
