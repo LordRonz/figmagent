@@ -720,6 +720,30 @@ test("AI loading follows generation and clipboard work, and clears on interrupti
 
   await send({ type: "STALE", revision: 1 });
   click("copy-changes");
+  const deferredChangeRequest = sent[sent.length - 1];
+  assert.ok(deferredChangeRequest?.type === "GENERATE");
+  const warningEdit = structuredClone(context);
+  warningEdit.warnings = [];
+  const changeResult = send({
+    ...deferredChangeRequest,
+    type: "RESULT",
+    output: uiOutput({
+      context: warningEdit,
+      figm: serializeFigm(warningEdit),
+      ai: serializeForAi(warningEdit),
+      json: serializeJson(warningEdit),
+      nodeCount: 4,
+    }),
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  finishCopy();
+  await changeResult;
+  assert.equal(copied, serializeForAi(warningEdit));
+  assert.match(get("status").textContent, /copied full FIGM\/1 context · baseline updated/);
+  const copiedChanges = copied;
+
+  await send({ type: "STALE", revision: 1 });
+  click("copy-changes");
   const changeRequest = sent[sent.length - 1];
   assert.ok(changeRequest?.type === "GENERATE");
   const edited = structuredClone(context);
@@ -738,7 +762,7 @@ test("AI loading follows generation and clipboard work, and clears on interrupti
     }),
   });
   assert.equal(get("status").textContent, "Companion assets changed; download a new handoff");
-  assert.equal(copied, ai);
+  assert.equal(copied, copiedChanges);
 
   await send({ type: "STALE", revision: 1 });
   denyDeferredCopy = true;
