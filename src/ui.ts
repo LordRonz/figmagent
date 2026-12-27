@@ -252,7 +252,7 @@ function requestGenerate(kind: ActionKind): void {
   const id = ++requestId;
   const scopeKey = currentScopeKey();
   const action: PendingAction = { kind, scopeKey, revision: pluginRevision, viewRevision };
-  if (kind === "ai" || kind === "json") {
+  if (kind === "ai" || kind === "json" || kind === "changes") {
     const clipboard = startTextCopy();
     if (clipboard) action.clipboard = clipboard;
   }
@@ -334,8 +334,14 @@ async function copyChanges(
   scopeKey: string,
   actionRevision: number,
   actionViewRevision: number,
+  clipboard?: PendingTextCopy,
 ): Promise<void> {
+  const isCurrent = () =>
+    scopeKey === currentScopeKey() &&
+    actionRevision === pluginRevision &&
+    actionViewRevision === viewRevision;
   if (!baseline || baseline.scopeKey !== scopeKey) {
+    clipboard?.cancel();
     setReady("Selection or options changed; create a full handoff first");
     return;
   }
@@ -351,11 +357,13 @@ async function copyChanges(
           },
         );
   if (!delta?.changed) {
+    clipboard?.cancel();
     companionNotice.classList.add("hidden");
     setReady("No changes to copy");
     return;
   }
   if (delta.assetChanges.length) {
+    clipboard?.cancel();
     companionNotice.classList.remove("hidden");
     setReady("Companion assets changed; download a new handoff");
     return;
@@ -363,15 +371,11 @@ async function copyChanges(
   const deltaText = serializeDelta(delta);
   const useFullExport = deltaText.length > AI_PREAMBLE.length + output.figm.length;
   try {
-    await copyText(useFullExport ? AI_PREAMBLE + output.figm : deltaText);
-    if (
-      scopeKey !== currentScopeKey() ||
-      actionRevision !== pluginRevision ||
-      actionViewRevision !== viewRevision
-    ) {
-      setReady("The design changed; generate again to refresh output");
-      return;
-    }
+    const text = useFullExport ? AI_PREAMBLE + output.figm : deltaText;
+    const copied = clipboard ? await clipboard.finish(text) : false;
+    if (!isCurrent()) return;
+    if (!copied) await copyText(text);
+    if (!isCurrent()) return;
     establishBaseline(output, scopeKey, delta.current);
     setReady(
       useFullExport
@@ -380,7 +384,7 @@ async function copyChanges(
       "success",
     );
   } catch (error) {
-    setError(error instanceof Error ? error.message : "Copy changes failed");
+    if (isCurrent()) setError(error instanceof Error ? error.message : "Copy changes failed");
   }
 }
 
@@ -768,7 +772,13 @@ window.onmessage = async (event: MessageEvent<{ pluginMessage?: PluginToUiMessag
       return;
     }
     if (action.kind === "changes") {
-      await copyChanges(message.output, action.scopeKey, action.revision, action.viewRevision);
+      await copyChanges(
+        message.output,
+        action.scopeKey,
+        action.revision,
+        action.viewRevision,
+        action.clipboard,
+      );
       return;
     }
     await copyOutput(
