@@ -51,7 +51,15 @@ export function normalizeValue(value: unknown): JsonValue | undefined {
     const result: JsonObject = {};
     for (const key of Object.keys(value).sort()) {
       const normalized = normalizeValue(value[key]);
-      if (normalized !== undefined) result[key] = normalized;
+      if (normalized === undefined) continue;
+      if (key === "__proto__") {
+        Object.defineProperty(result, key, {
+          value: normalized,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      } else result[key] = normalized;
     }
     return result;
   }
